@@ -1,6 +1,7 @@
 title: spread-policy
 authors:
   - "@huaouo"
+  - "@payjain"
 reviewers:
   - "@qiujian16"
   - "@elgnay"
@@ -10,7 +11,7 @@ approvers:
   - "@elgnay"
   - "@haoqing0110"
 creation-date: 2022-08-03
-last-updated: 2022-10-28
-status: provisional
+last-updated: 2026-11-25
+status: implementable
 see-also:
   - "/enhancements/sig-architecture/6-placements"
