@@ -418,7 +418,8 @@ For a writable claim, the agent will read the live resource and use the followin
 |---|---|
 | Absent | Create it with the expected owner annotation and the owner reference required by the Work's deletion policy. |
 | Owner matches this addon instance | Ensure Work ownership and apply the addon's desired fields. |
-| Owner annotation is absent on the generated runtime Namespace claimed by KEP 191 | Claim it for this instance using the UID and resourceVersion just read, then reconcile it as owned. |
+| Owner annotation is absent on the generated runtime Namespace claimed by KEP 191, and its UID is not tracked by this Work | Claim it for this instance using the UID and resourceVersion just read, then reconcile it as owned. |
+| Owner annotation is absent on a resource whose UID this Work already tracks | Leave it unchanged and report `HostingResourceConflict`. |
 | Owner annotation is absent on an addon-supplied resource | Leave it unchanged and report `HostingResourceConflict`. |
 | Owner annotation is present with a different value | Leave it unchanged and report `HostingResourceConflict`. |
 

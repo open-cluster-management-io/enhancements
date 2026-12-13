@@ -337,13 +337,23 @@ the work agent will check the `hosting-addon` annotation on the live Namespace.
 | Namespace at the generated name | Writable claim Work behavior |
 |---|---|
 | Absent | Create the Namespace with this instance's annotation. |
-| Exists without the annotation | Set the annotation to this instance's identity and establish Work ownership. |
+| Exists without the annotation, UID not tracked by this claim | Set the annotation to this instance's identity and establish Work ownership. |
+| Exists without the annotation, UID already tracked by this claim | Leave the Namespace untouched and report a conflict. |
 | Annotation matches this instance | Reconcile the Namespace using the same Work ownership and SSA rules as for one the agent created. |
 | Annotation has a different value | Leave the Namespace untouched and report a conflict. |
 
 Adoption will use the UID and resourceVersion from the read that found the annotation absent. If
 the Namespace changes before that write, the agent will read it again and repeat the check. Once
 ownership is established, the claim Work will apply the desired fields using SSA with `force: true`.
+
+Adoption happens once per Namespace UID. If the annotation is later removed from a Namespace this
+claim already tracks, the agent will not add it back, and uninstall will preserve that Namespace.
+
+If the agent stops after the annotation write and before it records the UID in AppliedManifestWork,
+it will read the Namespace again after restart, find this instance's annotation, and record the UID
+as for an owned Namespace. If the claim Work is deleted before that happens, finalization has no
+tracked UID and will preserve the Namespace with its annotation. An administrator can delete it
+after inspection.
 
 The framework will create runtime Works only when the Namespace claim has its expected writable
 configuration and reports `Applied=True` and `HostingResourceClaimSupported=True` for the current
@@ -572,6 +582,8 @@ Integration tests will cover:
 - a pre-created Namespace at the generated name keeping its UID as the writable claim adds the
   expected annotation, followed by runtime delivery and deletion of that Namespace on uninstall;
 - an ownership change between the read and the adoption write causing a fresh ownership check;
+- removing the annotation from a claimed Namespace while the claim is active producing a conflict
+  instead of adoption, and uninstall preserving that Namespace;
 - a namespace owned by another addon producing `HostingResourceConflict`;
 - registration Secret and Lease creation only after ownership has been verified;
 - replacement of a registration Secret with an unrelated Secret between its ownership check and
