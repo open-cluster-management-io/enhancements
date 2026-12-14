@@ -131,6 +131,15 @@ Namespace and leave the `hosting-addon` annotation unset for the work agent to c
 can read all Secrets there can also read the addon's credentials. Uninstalling the addon will
 delete the claimed Namespace and its contents, including objects that predate the addon.
 
+**A Namespace recreated during deletion can be adopted and then deleted.** Deletion step 1 stops
+the framework from creating or adopting Namespaces, but the claim Work stays on the hosting cluster
+until step 5, and the work agent keeps applying it. If the tracked Namespace is deleted and someone
+creates an unannotated Namespace at the generated name in that window, the agent can adopt it, and
+step 5 will delete it with its contents. This proposal accepts that risk instead of adding a Work
+API field that tells the agent to stop creating and adopting. The name is generated for this addon
+instance, so nothing else should be created there. Uninstall already relies on the same assumption
+when it deletes an adopted Namespace.
+
 **An annotation is not proof against a privileged actor.** An actor that can create or modify
 namespaces can copy an annotation. Kubernetes RBAC remains the authorization boundary. The annotation
 is a coordination and collision-detection mechanism, not authentication.
@@ -475,7 +484,8 @@ the hosted agent runs in an unverified namespace.
 Deletion will proceed in this order:
 
 1. Stop creating or adopting Namespaces and stop creating or updating runtime resources for the
-   terminating addon. Retain the tracked Namespace UID for cleanup.
+   terminating addon. Retain the tracked Namespace UID for cleanup. The claim Work stays in place
+   until step 5; see Risks and Mitigations for what that allows.
 2. If a hosting pre-delete hook is configured, create its Work only after its finalizer is present and
    wait for the hook's terminal result according to the existing hook contract.
 3. If a hook builder no longer returns a hook, delete any stale hook Work and wait for its actual
