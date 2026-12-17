@@ -5,6 +5,23 @@ Spread Policy across Failure-domains in Placement APIs
 This document proposes relevant API and code changes to apply for the OCM project [Topology-aware scheduling in cloud-native multi-cluster/multi-cloud environments](https://summer-ospp.ac.cn/#/org/prodetail/221390086) in OSPP 2022.
 This work is based on [previous community discussions](https://github.com/open-cluster-management-io/community/issues/49#issuecomment-857743027) on spread policy with several modifications.
 
+## Status update (2026)
+
+The API in this proposal was merged in October 2022 ([api#181](https://github.com/open-cluster-management-io/api/pull/181)) and is served in `cluster.open-cluster-management.io/v1beta1`.
+The scheduler code was never merged.
+Today the API server accepts `spec.spreadPolicy`, and the placement scheduler ignores it: clusters are sorted by score, then by name, and the first `numberOfClusters` are kept.
+The `builtIn: Spread` prioritizer listed in the API doc is rejected by the scheduler as misconfigured.
+See [ocm#1853](https://github.com/open-cluster-management-io/ocm/issues/1853) for a kind reproduction.
+
+This update:
+
+1. Splits the work into phases. Alpha covers one topology key, behind a feature gate that is off by default. Joint spread across several keys (the original design below) moves to Beta.
+2. Describes the Alpha design against the current scheduler.
+3. Answers edge cases the 2022 design left open.
+4. Adds a test plan, upgrade notes and graduation criteria.
+
+No API changes are proposed. The served API stays as it is.
+
 ## Background
 Modern cloud providers typically provide K8s clusters in different datacenters and cities.
 Besides, as a user, a company may want to use clusters from different providers plus some self-hosted clusters.
@@ -102,6 +119,23 @@ Generally, we have two goals for the spread policy:
 1. Cover the full functionality in the Motivation section;
 2. Implement a high-performance and scalable mechanism that works for thousands of clusters efficiently.
 
+### Goals by phase
+
+**Alpha**
+- Use case 1 (label or claim as the topology key), use case 2 (even spread) and use case 3 (max skew) for **one** topology key.
+- Both `whenUnsatisfiable` modes.
+- Off by default, behind the `PlacementTopologySpread` feature gate. When the gate is off, scheduling is unchanged.
+
+**Beta**
+- Use case 4 (joint spread across several keys), using the design in [Joint spread design](#joint-spread-design-beta).
+- Decide whether `builtIn: Spread` is needed as a weight that blends spread with prioritizer scores.
+- Decide whether decision groups should be spread-aware.
+
+### Non-Goals
+- Use case 5 (spread with ratio).
+- Spreading across hubs. Each hub schedules only its own ManagedClusters.
+- Moving existing decisions only to rebalance onto a newly added domain, when the constraint is still met (see [Domain changes](#domain-changes)).
+
 ## Proposal
 
 ### API Spec
@@ -179,6 +213,9 @@ const (
 ```
 
 ### API Example
+
+Examples 1 and 4 use several topology keys and `builtIn: Spread`, so they are Beta.
+Examples 2 and 3 are supported in Alpha.
 
 1. General
 
@@ -285,7 +322,117 @@ spec:
       topologyKeyType: Label
 ```
 
-### Implementation
+### Alpha design (one topology key)
+
+#### Where spread runs
+
+The placement scheduler runs these steps today:
+
+1. Filters (predicates, taint tolerations) produce the feasible clusters.
+2. Prioritizers score them.
+3. Clusters are sorted by total score, then by name.
+4. `selectClusters` keeps the first `numberOfClusters`.
+5. Decisions are split into decision groups and written to PlacementDecisions.
+
+Alpha replaces step 4 with a spread-aware selection when both of these are true:
+
+- the `PlacementTopologySpread` feature gate is enabled, and
+- `spec.spreadPolicy.spreadConstraints` is not empty.
+
+In every other case, step 4 is unchanged.
+Filters, prioritizers, sorting and decision groups are not changed.
+
+The feature gate is added to the placement feature gates and set through `ClusterManager.spec.placementConfiguration.featureGates`:
+
+```go
+const (
+	// PlacementTopologySpread makes the placement scheduler honor
+	// spec.spreadPolicy.spreadConstraints when it selects clusters.
+	PlacementTopologySpread featuregate.Feature = "PlacementTopologySpread"
+)
+
+var DefaultHubPlacementFeatureGates = map[featuregate.Feature]featuregate.FeatureSpec{
+	// existing placement gates ...
+	PlacementTopologySpread: {Default: false, PreRelease: featuregate.Alpha},
+}
+```
+
+#### Selection
+
+Definitions, for the topology key of the constraint:
+
+- A cluster's **domain** is the value of the label (`topologyKeyType: Label`) or of the ClusterClaim (`topologyKeyType: Claim`) named by `topologyKey`.
+- The **domains** are the distinct values among the feasible clusters that have the key.
+- **count(d)** is the number of clusters already selected from domain `d`.
+- **skew** is `max(count) - min(count)`, over all domains, including those with nothing left to select.
+- A candidate in `d` **keeps skew within `maxSkew`** if the skew computed with `count(d)` raised by one is at most `maxSkew`.
+
+The scheduler selects one cluster at a time, keeping the score order from step 3, until `numberOfClusters` are selected or no candidates are left:
+
+1. Candidates are the feasible clusters that have the key and are not yet selected.
+2. Keep the candidates that keep skew within `maxSkew`.
+3. If any are left, select the first one in score order.
+4. If none are left:
+   - `DoNotSchedule`: stop. Fewer than `numberOfClusters` are selected.
+   - `ScheduleAnyway`: select the candidate that gives the smallest skew. Ties go to score order.
+
+This is the selection in the original design for a single key, with one difference: Alpha does not add a weighted spread score.
+Within `maxSkew`, the prioritizer scores decide, so `maxSkew` controls how much spread can give way to scores.
+With `maxSkew: 1`, spread always wins over score.
+
+With the candidates of each domain kept in score order, the cost is O(numberOfClusters × domains), which is small next to scoring.
+
+#### Example: the fault-domain use case
+
+Six clusters, all with equal scores, `numberOfClusters: 3`, `maxSkew: 1`:
+
+| Cluster | faultdomain | Today | Alpha |
+|---------|-------------|-------|-------|
+| c1 | pod1 | selected | selected |
+| c2 | pod1 | selected |  |
+| c3 | pod2 | selected | selected |
+| c4 | pod2 |  |  |
+| c5 | pod3 |  | selected |
+| c6 | pod3 |  |  |
+
+Today, one pod1 failure takes down 2 of 3 copies. With Alpha, each domain holds one copy.
+
+Steps:
+1. All counts are 0, so every candidate keeps skew at 1. c1 is first in score order.
+2. Selecting from pod1 again would make skew 2, so only pod2 and pod3 remain. c3 is first.
+3. Only pod3 keeps skew within 1 (1/1/1, skew 0). c5 is selected.
+
+#### Example: not enough clusters
+
+pod1 has c1, c2 and c3, and pod2 has c4. `numberOfClusters: 4`, `maxSkew: 1`:
+
+1. c1 (counts pod1=1, pod2=0)
+2. c4: pod1 would make skew 2 (pod1=1, pod2=1)
+3. c2: pod2 has nothing left; pod1 gives skew 1 (pod1=2, pod2=1)
+4. c3 would make skew 2.
+   - `DoNotSchedule`: stop with 3 clusters. `PlacementSatisfied` is `False` with reason `NotAllDecisionsScheduled`, and the message says that `maxSkew` on `faultdomain` cannot be met.
+   - `ScheduleAnyway`: select c3, and the message says the skew limit was exceeded.
+
+#### Edge cases
+
+| Case | Alpha behavior |
+|------|----------------|
+| Cluster without the topology key | Not selected, in both modes. Kubernetes also filters them out for `DoNotSchedule`; with `ScheduleAnyway` it keeps them with no spread score. Alpha skips them in both modes so every selected cluster has a domain. The condition message reports how many feasible clusters were skipped. |
+| `numberOfClusters` not set | The target is the number of feasible clusters that have the key, and the selection above runs as usual. With `ScheduleAnyway`, all of them are selected. With `DoNotSchedule`, selection stops when no candidate keeps skew within `maxSkew`: with 3 clusters in pod1, 1 in pod2 and `maxSkew: 1`, 3 clusters are selected. |
+| More than one constraint | Only the first is applied. The Placement gets a Warning event naming the ignored constraints, and the `PlacementSatisfied` message says they were not checked. The condition status follows the first constraint only: it stays `True` when that constraint is met and all decisions are scheduled, so a consumer that reads only the status does not see the unchecked constraints; the message and the event are where they show. The Placement is not marked `Misconfigured`, because a misconfigured Placement loses all its decisions, so turning on the gate would remove workloads. |
+| `prioritizerPolicy` with `builtIn: Spread` | Still rejected as misconfigured, as today. Weighted spread is a Beta question. |
+| Decision groups | Groups are cut from the spread selection as they are today. A group can hold a whole domain. Spread-aware groups are a Beta question. |
+| Gate off, `spreadPolicy` set | Selection is unchanged. The Placement gets a Warning event saying spreadPolicy is not applied. |
+
+#### Domain changes
+
+Each scheduling run selects from scratch, as today.
+
+- **A domain is added.** If the current decisions still meet `maxSkew`, spread does not ask for a move. Whether the current clusters are kept follows the prioritizer scores, as today (the `Steady` prioritizer, on by default in `Additive` mode).
+- **A move is needed to meet the constraint.** Example: 4 clusters spread 2/2 over two domains with `maxSkew: 1`, then a third domain appears. 2/2/0 has skew 2, so at least one decision moves to the new domain. How many move depends on the scores: if the new domain's clusters score highest, for example with `Steady` disabled, selection can end at 1/1/2 and two decisions move. This happens in both modes: `ScheduleAnyway` only differs from `DoNotSchedule` when no candidate keeps skew within `maxSkew`, and the new domain has one.
+- **A domain is removed or its clusters are filtered out.** Decisions in it are replaced from the remaining domains, as when any cluster becomes infeasible today. With `DoNotSchedule`, the replacement can be incomplete when the remaining domains cannot meet `maxSkew`. Example: domains with 5, 2 and 2 clusters, 6 decisions spread 2/2/2, `maxSkew: 1`. When the third domain is removed, selection stops at 3/2, so only one of the two lost decisions is replaced, and `PlacementSatisfied` is `False` with reason `NotAllDecisionsScheduled`.
+
+### Joint spread design (Beta)
 The current scheduling framework contains two types of plugins, i.e., `Filter`s and `Prioritizer`s. 
 `Filter`s are invoked *before* `Prioritizer`s to handle hard constrains, filtering the clusters. 
 Then, the `Prioritizer`s score the clusters.
@@ -418,16 +565,61 @@ Here, we need a weight of the spread selector. If it is two:
 | c5           | 100                       | 50                | 100*2+50=250  |
 
 Hence, for this `selectOne`, we select cluster c5.
+
+### Test Plan
+
+**Unit tests** for the selection:
+- Names alternate between domains, and names sorted by domain. With equal scores and `maxSkew: 1`, both orders select 1/1. With `maxSkew: 2` and `numberOfClusters: 2`, sorted-by-domain selects 2/0 and alternating selects 1/1, because within `maxSkew` score and name order decide.
+- Label and Claim keys.
+- `maxSkew` 1 and 2. Not enough clusters with both `whenUnsatisfiable` modes.
+- Clusters without the key, `numberOfClusters` not set, more than one constraint.
+- Gate off: selection matches today's for the same input.
+
+**Integration tests** (envtest) for the scheduling controller: decisions, the `PlacementSatisfied` message, and Warning events with the gate on and off.
+
+**E2E test** on kind: a hub with ManagedClusters labeled across three fault domains, names sorted by domain, `numberOfClusters: 3`, `maxSkew: 1`. Expect one cluster per domain. Add a fourth domain whose clusters score lower than the selected ones and expect no decision to move. In a second case, give a cluster in the new domain the highest score and expect at least one decision to move into it.
+
 ### Graduation Criteria
 
 #### Alpha
-1. Demonstrate proposed features at the community meeting (last week in Sept 2022);
-2. The new APIs are reviewed and accepted.
+1. `PlacementTopologySpread` gate, off by default.
+2. One topology key, `maxSkew`, both `whenUnsatisfiable` modes, Label and Claim keys, as in [Alpha design](#alpha-design-one-topology-key).
+3. Unit, integration and e2e tests above pass in CI.
+4. Spread behavior documented on open-cluster-management.io.
 
 #### Beta
-1. Implementation is completed to support all the functionalities; 
-2. Develop test cases to cover all the cases including corner cases;
-3. Build a simulator for deterministic output and integration test.
+1. Joint spread across several keys, as in [Joint spread design](#joint-spread-design-beta).
+2. Decisions recorded for `builtIn: Spread` weighting and spread-aware decision groups.
+3. Feedback from Alpha users addressed.
+4. Gate on by default.
 
 #### GA
 1. Pass the performance/scalability testing.
+2. Upgrade and gate on/off tests for Placements that already have `spreadPolicy`.
+
+### Upgrade / Downgrade Strategy
+
+No API changes, so there is nothing to migrate.
+
+Placements that already set `spreadPolicy` are scheduled as today until the gate is turned on.
+Turning the gate on can change their decisions on the next scheduling run. That is the intended effect, and the release notes must say so.
+Clusters without the topology key are not selected, so a Placement whose topology key no feasible cluster has loses all its decisions when the gate is turned on.
+Before turning the gate on, operators should check that each topology key in an existing `spreadPolicy` is set on its feasible clusters. The release notes must call this out.
+Turning the gate off, or downgrading, returns to today's selection on the next run.
+
+### Version Skew Strategy
+
+Only the placement controller on the hub changes. Managed clusters and agents are not involved.
+
+### Open Questions
+
+1. **Moves to meet the constraint.** In both modes, a new domain can move a decision (see [Domain changes](#domain-changes)). Is that acceptable for Alpha, or should a decision only move when its own cluster becomes infeasible?
+2. **Clusters without the key.** Skip them (proposed; matches Kubernetes for `DoNotSchedule` only), or treat them as one extra domain?
+3. **More than one constraint in Alpha.** Apply the first and warn (proposed), or reject with an admission check so the Placement is never stored?
+4. **Debug server.** Should the placement debug server show the spread step, as it shows filter and prioritizer results?
+
+### Alternatives
+
+1. **Keep using decision groups.** Users can list each domain in `decisionStrategy.groups`. It works today, but every domain has to be listed and the list goes stale as domains are added or renamed. That burden is what this proposal removes.
+2. **Deprecate `spreadPolicy`.** The field has never worked, so removing it is an option. It is already in a served v1beta1 API, and users still need the feature, so this update implements it instead.
+3. **Implement the full original design at once.** Joint spread and weighted spread add a new plugin type and more review. Alpha delivers the single-key case first, which covers the common fault-domain use case.
